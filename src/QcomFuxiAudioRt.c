@@ -29,7 +29,57 @@ qcom_u128 __udivti3(qcom_u128 n, qcom_u128 d) {
 }
 #endif
 
-/* Minimal little-endian GPR packet writer (24-byte GPR header + APM command payload). */
+/* ---- Freestanding lock-protected cross-thread command queue helpers ---- */
+static void cmd_lock(QcomFuxiAudioRt *rt) {
+    if (rt->transport.queue_lock) {
+        rt->transport.queue_lock(rt->transport_ctx);
+        return;
+    }
+    while (__atomic_exchange_n(&rt->cmd_spinlock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        while (__atomic_load_n(&rt->cmd_spinlock, __ATOMIC_RELAXED) != 0u) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+            __asm__ volatile("pause" ::: "memory");
+#endif
+        }
+    }
+}
+
+static void cmd_unlock(QcomFuxiAudioRt *rt) {
+    if (rt->transport.queue_unlock) {
+        rt->transport.queue_unlock(rt->transport_ctx);
+        return;
+    }
+    __atomic_store_n(&rt->cmd_spinlock, 0u, __ATOMIC_RELEASE);
+}
+
+static void sync_atomic_mirrors(QcomFuxiAudioRt *rt) {
+    __atomic_store_n(&rt->atomic_voice_phase, (uint32_t)rt->voice_phase, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->atomic_voice_route, (uint32_t)rt->voice_route, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->atomic_mic_muted, rt->voice_mic_muted ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+static int enqueue_cmd(QcomFuxiAudioRt *rt, const QcomFuxiAudioCmd *cmd) {
+    if (!rt || !cmd) return QCOM_FUXI_ERR_INVALID;
+    cmd_lock(rt);
+    if (rt->cmd_count >= QCOM_FUXI_CMD_QUEUE_CAP) {
+        rt->cmd_dropped++;
+        cmd_unlock(rt);
+        return QCOM_FUXI_ERR_QUEUE_FULL;
+    }
+    const uint32_t tail = (rt->cmd_head + rt->cmd_count) % QCOM_FUXI_CMD_QUEUE_CAP;
+    rt->cmd_ring[tail] = *cmd;
+    rt->cmd_count++;
+    cmd_unlock(rt);
+
+    if (rt->transport.wake) {
+        rt->transport.wake(rt->transport_ctx);
+    }
+    return 0;
+}
+
+/* ---- Minimal little-endian GPR packet writer (24-byte GPR header + APM payload) ---- */
 typedef struct {
     uint8_t *buf;
     uint32_t len;
@@ -100,7 +150,7 @@ uint32_t qcom_ar_build_graph_cmd(uint8_t *out, uint32_t cap, uint32_t src_port,
     w_begin(&w, out, cap, src_port, QCOM_AR_APM_IID, token, opcode);
     /* APM command payload = 16-byte param hdr + 8-byte sg_list ({count=1, sg_id}) = 24 bytes */
     w_apm_cmd_hdr(&w, 24u);
-    w_apm_param_hdr(&w, QCOM_AR_APM_IID, 0x08001005u /* PARAM_SG_LIST */, 8u);
+    w_apm_param_hdr(&w, QCOM_AR_APM_IID, QCOM_AR_PID_SG_LIST, 8u);
     w_put32(&w, 1u);
     w_put32(&w, sg_id);
     return w_finish(&w);
@@ -149,8 +199,40 @@ uint32_t qcom_ar_build_vcpm_cal_keys_cfg(uint8_t *out, uint32_t cap, uint32_t sr
     return w_finish(&w);
 }
 
+uint32_t qcom_ar_build_tdm_intf_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
+                                    uint32_t token, uint32_t sink_iid, uint32_t slot_mask) {
+    GprWriter w;
+    w_begin(&w, out, cap, src_port, QCOM_AR_APM_IID, token, QCOM_AR_OP_SET_CFG);
+    /* Exact 28-byte TDM-LPAIF-RX-SECONDARY config from Tutu_acdb_cal.acdb + 4-byte 8B pad = 48 bytes */
+    w_apm_cmd_hdr(&w, 48u);
+    w_apm_param_hdr(&w, sink_iid, QCOM_AR_PID_PCM_TDM_INTF_CFG, 28u);
+    w_put32(&w, QCOM_TUTU_LPAIF_PRIMARY);
+    w_put32(&w, QCOM_TUTU_TDM_INTF_SECONDARY);
+    w_put32(&w, QCOM_TUTU_TDM_SYNC_MODE_SRC);
+    w_put32(&w, slot_mask ? slot_mask : QCOM_TUTU_TDM_SLOT_MASK_HANDSET);
+    w_put32(&w, QCOM_TUTU_TDM_SLOTS_AND_WIDTH);
+    w_put32(&w, QCOM_TUTU_TDM_CTRL_DATA_OE);
+    w_put32(&w, QCOM_TUTU_TDM_SYNC_DATA_DELAY);
+    w_put32(&w, 0u); /* 8-byte alignment pad */
+    return w_finish(&w);
+}
+
+uint32_t qcom_ar_build_codec_dma_intf_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
+                                          uint32_t token, uint32_t src_iid, uint32_t channel_mask) {
+    GprWriter w;
+    w_begin(&w, out, cap, src_port, QCOM_AR_APM_IID, token, QCOM_AR_OP_SET_CFG);
+    /* Exact 12-byte CODEC_DMA-LPAIF_RXTX-TX-3 config from Tutu_acdb_cal.acdb + 4-byte 8B pad = 32 bytes */
+    w_apm_cmd_hdr(&w, 32u);
+    w_apm_param_hdr(&w, src_iid, QCOM_AR_PID_CODEC_DMA_INTF_CFG, 12u);
+    w_put32(&w, QCOM_TUTU_LPAIF_RXTX);
+    w_put32(&w, QCOM_TUTU_CODEC_DMA_TX3);
+    w_put32(&w, channel_mask ? channel_mask : QCOM_TUTU_CODEC_DMA_MASK_1CH);
+    w_put32(&w, 0u); /* 8-byte alignment pad */
+    return w_finish(&w);
+}
+
 static int send_pkt(QcomFuxiAudioRt *rt, const uint8_t *pkt, uint32_t len) {
-    if (!len) return -1;
+    if (!len) return QCOM_FUXI_ERR_INVALID;
     if (!rt->transport.gpr_send) return 0;
     return rt->transport.gpr_send(rt->transport_ctx, pkt, len);
 }
@@ -184,10 +266,37 @@ static int send_vcpm_cal_keys(QcomFuxiAudioRt *rt, uint32_t vsid, uint32_t voc_m
     return send_pkt(rt, pkt, len);
 }
 
+static int send_tdm_intf_cfg(QcomFuxiAudioRt *rt, uint32_t sink_iid, uint32_t slot_mask) {
+    uint8_t pkt[128];
+    const uint32_t len = qcom_ar_build_tdm_intf_cfg(pkt, sizeof(pkt), rt->gpr_src_port,
+                                                    ++rt->gpr_token, sink_iid, slot_mask);
+    return send_pkt(rt, pkt, len);
+}
+
+static int send_codec_dma_intf_cfg(QcomFuxiAudioRt *rt, uint32_t src_iid, uint32_t channel_mask) {
+    uint8_t pkt[128];
+    const uint32_t len = qcom_ar_build_codec_dma_intf_cfg(pkt, sizeof(pkt), rt->gpr_src_port,
+                                                          ++rt->gpr_token, src_iid, channel_mask);
+    return send_pkt(rt, pkt, len);
+}
+
 static int set_mic_hw(QcomFuxiAudioRt *rt, bool enable, uint32_t mask) {
-    rt->active_mic_mask = enable ? mask : 0u;
-    if (!rt->transport.mic_set_path) return 0;
-    return rt->transport.mic_set_path(rt->transport_ctx, enable, rt->active_mic_mask);
+    const uint32_t target_mask = enable ? (mask ? mask : QCOM_FUXI_MIC_MASK_AMIC1) : 0u;
+    if (rt->mic_hw_enabled == enable && rt->active_mic_mask == target_mask) {
+        return 0;
+    }
+    if (rt->transport.mic_set_path) {
+        const int rc = rt->transport.mic_set_path(rt->transport_ctx, enable, target_mask);
+        if (rc != 0) return rc;
+    }
+    rt->mic_hw_enabled = enable;
+    rt->active_mic_mask = target_mask;
+    if (enable) {
+        rt->mic_enable_count++;
+    } else {
+        rt->mic_disable_count++;
+    }
+    return 0;
 }
 
 static QcomCs35l41Route cs35_route_for_voice(QcomVoiceRoute r) {
@@ -206,6 +315,48 @@ static uint32_t tx_channels_for_voice_route(QcomVoiceRoute r) {
     return r == QCOM_VOICE_ROUTE_SPEAKERPHONE ? 2u : 1u;
 }
 
+static uint32_t tdm_slot_mask_for_voice_route(QcomVoiceRoute r) {
+    return r == QCOM_VOICE_ROUTE_SPEAKERPHONE
+               ? QCOM_TUTU_TDM_SLOT_MASK_SPEAKER
+               : QCOM_TUTU_TDM_SLOT_MASK_HANDSET;
+}
+
+static uint32_t codec_dma_mask_for_voice_route(QcomVoiceRoute r) {
+    return r == QCOM_VOICE_ROUTE_SPEAKERPHONE
+               ? QCOM_TUTU_CODEC_DMA_MASK_2CH
+               : QCOM_TUTU_CODEC_DMA_MASK_1CH;
+}
+
+static uint32_t rx_dev_sg_for_voice_route(QcomVoiceRoute r) {
+    return r == QCOM_VOICE_ROUTE_SPEAKERPHONE
+               ? QCOM_TUTU_SG_VOICE_RX_DEV_SPEAKER
+               : QCOM_TUTU_SG_VOICE_RX_DEV_HANDSET;
+}
+
+static uint32_t rx_sink_iid_for_voice_route(QcomVoiceRoute r) {
+    return r == QCOM_VOICE_ROUTE_SPEAKERPHONE
+               ? QCOM_TUTU_IID_TDM_SINK_SPEAKER
+               : QCOM_TUTU_IID_TDM_SINK_HANDSET;
+}
+
+static uint32_t tx_dev_sg_for_voice_route(QcomVoiceRoute r) {
+    return r == QCOM_VOICE_ROUTE_SPEAKERPHONE
+               ? QCOM_TUTU_SG_VOICE_TX_DEV_SPEAKER
+               : QCOM_TUTU_SG_VOICE_TX_DEV_HANDSET;
+}
+
+static uint32_t tx_src_iid_for_voice_route(QcomVoiceRoute r) {
+    return r == QCOM_VOICE_ROUTE_SPEAKERPHONE
+               ? QCOM_TUTU_IID_MIC_DMA_SPEAKER
+               : QCOM_TUTU_IID_MIC_DMA_HANDSET;
+}
+
+static int ensure_amp_dai_mode(QcomFuxiAudioRt *rt, QcomCs35l41DaiMode mode) {
+    if (!rt->amps || !rt->amps->initialized) return 0;
+    if (rt->amps->dai_mode == mode) return 0;
+    return qcom_cs35l41_set_dai_mode(rt->amps, mode);
+}
+
 static int sync_normal_pcm_route(QcomFuxiAudioRt *rt) {
     if (rt->voice_phase != VOICE_PHASE_IDLE) {
         /* Cellular voice call owns physical amp & mic routing while active. */
@@ -221,7 +372,9 @@ static int sync_normal_pcm_route(QcomFuxiAudioRt *rt) {
     if (want_out) {
         const QcomCs35l41Route hw_route =
             want_rcv ? QCOM_CS35L41_ROUTE_EARPIECE_HANDSET : QCOM_CS35L41_ROUTE_SPEAKER_STEREO;
-        if (!rt->pcm_play_open) {
+        rc = ensure_amp_dai_mode(rt, QCOM_CS35L41_DAI_I2S_16BIT_48K);
+        if (rc != 0) return rc;
+        if (!rt->external_pcm_graphs && !rt->pcm_play_open) {
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_AR_SG_SPEAKER);
             if (rc != 0) return rc;
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_AR_SG_PLAY);
@@ -232,7 +385,7 @@ static int sync_normal_pcm_route(QcomFuxiAudioRt *rt) {
             rc = qcom_cs35l41_set_route(rt->amps, hw_route);
             if (rc != 0) return rc;
         }
-        if (!rt->pcm_play_started) {
+        if (!rt->external_pcm_graphs && !rt->pcm_play_started) {
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_SPEAKER);
             if (rc != 0) return rc;
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_PLAY);
@@ -243,7 +396,7 @@ static int sync_normal_pcm_route(QcomFuxiAudioRt *rt) {
             if (rc != 0) return rc;
             rt->pcm_play_started = true;
         }
-    } else if (rt->pcm_play_started) {
+    } else if (!rt->external_pcm_graphs && rt->pcm_play_started) {
         rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_PLAY);
         if (rc != 0) return rc;
         rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_SPEAKER);
@@ -258,14 +411,14 @@ static int sync_normal_pcm_route(QcomFuxiAudioRt *rt) {
     if (want_mic) {
         rc = set_mic_hw(rt, true, QCOM_FUXI_MIC_MASK_AMIC1);
         if (rc != 0) return rc;
-        if (!rt->pcm_cap_open) {
+        if (!rt->external_pcm_graphs && !rt->pcm_cap_open) {
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_AR_SG_MIC);
             if (rc != 0) return rc;
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_AR_SG_CAPTURE);
             if (rc != 0) return rc;
             rt->pcm_cap_open = true;
         }
-        if (!rt->pcm_cap_started) {
+        if (!rt->external_pcm_graphs && !rt->pcm_cap_started) {
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_MIC);
             if (rc != 0) return rc;
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_CAPTURE);
@@ -276,12 +429,14 @@ static int sync_normal_pcm_route(QcomFuxiAudioRt *rt) {
             if (rc != 0) return rc;
             rt->pcm_cap_started = true;
         }
-    } else if (rt->pcm_cap_started) {
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_CAPTURE);
-        if (rc != 0) return rc;
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_MIC);
-        if (rc != 0) return rc;
-        rt->pcm_cap_started = false;
+    } else {
+        if (!rt->external_pcm_graphs && rt->pcm_cap_started) {
+            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_CAPTURE);
+            if (rc != 0) return rc;
+            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_MIC);
+            if (rc != 0) return rc;
+            rt->pcm_cap_started = false;
+        }
         rc = set_mic_hw(rt, false, 0u);
         if (rc != 0) return rc;
     }
@@ -291,33 +446,42 @@ static int sync_normal_pcm_route(QcomFuxiAudioRt *rt) {
 
 static int teardown_voice_graphs(QcomFuxiAudioRt *rt) {
     int rc = 0;
+    const uint32_t tx_dev_sg =
+        rt->voice_tx_dev_sg ? rt->voice_tx_dev_sg : QCOM_TUTU_SG_VOICE_TX_DEV_HANDSET;
+    const uint32_t rx_dev_sg =
+        rt->voice_rx_dev_sg ? rt->voice_rx_dev_sg : QCOM_TUTU_SG_VOICE_RX_DEV_HANDSET;
+
     if (rt->voice_tx_started) {
         rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_TUTU_SG_VOICE_TX_STRM);
         if (rc != 0) return rc;
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_TUTU_SG_VOICE_TX_DEV);
+        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, tx_dev_sg);
         if (rc != 0) return rc;
         rt->voice_tx_started = false;
     }
     if (rt->voice_rx_started) {
         rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_TUTU_SG_VOICE_RX_STRM);
         if (rc != 0) return rc;
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_TUTU_SG_VOICE_RX_DEV);
+        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, rx_dev_sg);
         if (rc != 0) return rc;
         rt->voice_rx_started = false;
     }
     if (rt->voice_tx_open) {
         rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_CLOSE, QCOM_TUTU_SG_VOICE_TX_STRM);
         if (rc != 0) return rc;
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_CLOSE, QCOM_TUTU_SG_VOICE_TX_DEV);
+        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_CLOSE, tx_dev_sg);
         if (rc != 0) return rc;
         rt->voice_tx_open = false;
+        rt->voice_tx_dev_sg = 0u;
+        rt->voice_tx_src_iid = 0u;
     }
     if (rt->voice_rx_open) {
         rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_CLOSE, QCOM_TUTU_SG_VOICE_RX_STRM);
         if (rc != 0) return rc;
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_CLOSE, QCOM_TUTU_SG_VOICE_RX_DEV);
+        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_CLOSE, rx_dev_sg);
         if (rc != 0) return rc;
         rt->voice_rx_open = false;
+        rt->voice_rx_dev_sg = 0u;
+        rt->voice_rx_sink_iid = 0u;
     }
     return set_mic_hw(rt, false, 0u);
 }
@@ -325,38 +489,254 @@ static int teardown_voice_graphs(QcomFuxiAudioRt *rt) {
 int qcom_fuxi_audio_rt_init(QcomFuxiAudioRt *rt, QcomCs35l41Controller *amps,
                             const QcomFuxiAudioTransportOps *transport, void *transport_ctx,
                             uint32_t gpr_src_port) {
-    if (!rt) return -1;
+    if (!rt) return QCOM_FUXI_ERR_INVALID;
+    if (transport && ((transport->queue_lock != NULL) != (transport->queue_unlock != NULL))) {
+        return QCOM_FUXI_ERR_INVALID;
+    }
     for (size_t i = 0; i < sizeof(*rt); ++i) ((uint8_t *)rt)[i] = 0u;
     rt->amps = amps;
     if (transport) rt->transport = *transport;
     rt->transport_ctx = transport_ctx;
     rt->gpr_src_port = gpr_src_port ? gpr_src_port : 0x2001u;
+    rt->voice_sink_mode = QCOM_FUXI_VOICE_SINK_TDM;
     rt->voice_phase = VOICE_PHASE_IDLE;
     rt->voice_route = QCOM_VOICE_ROUTE_HANDSET;
     rt->voice_vsid = QCOM_VOICE_VSID_SIM1;
     qcom_voice_ringback_reset(&rt->ringback);
+    sync_atomic_mirrors(rt);
     return 0;
 }
 
+int qcom_fuxi_audio_rt_set_voice_sink_mode(QcomFuxiAudioRt *rt, QcomFuxiVoiceSinkMode mode) {
+    if (!rt) return QCOM_FUXI_ERR_INVALID;
+    if (mode != QCOM_FUXI_VOICE_SINK_TDM && mode != QCOM_FUXI_VOICE_SINK_MI2S) {
+        return QCOM_FUXI_ERR_INVALID;
+    }
+    rt->voice_sink_mode = mode;
+    return 0;
+}
+
+int qcom_fuxi_audio_rt_set_external_pcm_graphs(QcomFuxiAudioRt *rt, bool external) {
+    if (!rt) return QCOM_FUXI_ERR_INVALID;
+    rt->external_pcm_graphs = external;
+    return 0;
+}
+
+/* ---- Thread-safe producer APIs (queue commands for audio worker thread) ---- */
+int qcom_fuxi_audio_post_endpoint_active(QcomFuxiAudioRt *rt, uint32_t ep_mask, bool running) {
+    const QcomFuxiAudioCmd cmd = {
+        .kind = (uint8_t)QCOM_FUXI_CMD_ENDPOINT_ACTIVE,
+        .flag = running ? 1u : 0u,
+        .phase = 0u,
+        .route = 0u,
+        .u32_arg = ep_mask,
+    };
+    return enqueue_cmd(rt, &cmd);
+}
+
+int qcom_fuxi_audio_post_voice_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
+                                     uint32_t sim_slot, QcomVoiceRoute route) {
+    if (sim_slot > 1u) return QCOM_FUXI_ERR_INVALID;
+    if (route != QCOM_VOICE_ROUTE_HANDSET && route != QCOM_VOICE_ROUTE_SPEAKERPHONE) {
+        return QCOM_FUXI_ERR_INVALID;
+    }
+    const QcomFuxiAudioCmd cmd = {
+        .kind = (uint8_t)QCOM_FUXI_CMD_VOICE_PHASE,
+        .flag = 0u,
+        .phase = (uint8_t)phase,
+        .route = (uint8_t)route,
+        .u32_arg = sim_slot,
+    };
+    return enqueue_cmd(rt, &cmd);
+}
+
+int qcom_fuxi_audio_post_voice_local_ringback(QcomFuxiAudioRt *rt, uint32_t sim_slot, bool active) {
+    if (sim_slot > 1u) return QCOM_FUXI_ERR_INVALID;
+    const QcomFuxiAudioCmd cmd = {
+        .kind = (uint8_t)QCOM_FUXI_CMD_VOICE_LOCAL_RINGBACK,
+        .flag = active ? 1u : 0u,
+        .phase = 0u,
+        .route = 0u,
+        .u32_arg = sim_slot,
+    };
+    return enqueue_cmd(rt, &cmd);
+}
+
+int qcom_fuxi_audio_post_voice_early_media(QcomFuxiAudioRt *rt, uint32_t sim_slot, bool active) {
+    if (sim_slot > 1u) return QCOM_FUXI_ERR_INVALID;
+    const QcomFuxiAudioCmd cmd = {
+        .kind = (uint8_t)QCOM_FUXI_CMD_VOICE_EARLY_MEDIA,
+        .flag = active ? 1u : 0u,
+        .phase = 0u,
+        .route = 0u,
+        .u32_arg = sim_slot,
+    };
+    return enqueue_cmd(rt, &cmd);
+}
+
+int qcom_fuxi_audio_post_voice_call_grant(QcomFuxiAudioRt *rt, uint32_t sim_slot) {
+    if (sim_slot > 1u) return QCOM_FUXI_ERR_INVALID;
+    const QcomFuxiAudioCmd cmd = {
+        .kind = (uint8_t)QCOM_FUXI_CMD_VOICE_CALL_GRANT,
+        .flag = 1u,
+        .phase = 0u,
+        .route = 0u,
+        .u32_arg = sim_slot,
+    };
+    return enqueue_cmd(rt, &cmd);
+}
+
+int qcom_fuxi_audio_post_voice_call_end(QcomFuxiAudioRt *rt) {
+    const QcomFuxiAudioCmd cmd = {
+        .kind = (uint8_t)QCOM_FUXI_CMD_VOICE_CALL_END,
+        .flag = 0u,
+        .phase = 0u,
+        .route = 0u,
+        .u32_arg = 0u,
+    };
+    return enqueue_cmd(rt, &cmd);
+}
+
+int qcom_fuxi_audio_post_voice_route(QcomFuxiAudioRt *rt, QcomVoiceRoute route) {
+    if (route != QCOM_VOICE_ROUTE_HANDSET && route != QCOM_VOICE_ROUTE_SPEAKERPHONE) {
+        return QCOM_FUXI_ERR_INVALID;
+    }
+    const QcomFuxiAudioCmd cmd = {
+        .kind = (uint8_t)QCOM_FUXI_CMD_VOICE_ROUTE,
+        .flag = 0u,
+        .phase = 0u,
+        .route = (uint8_t)route,
+        .u32_arg = 0u,
+    };
+    return enqueue_cmd(rt, &cmd);
+}
+
+int qcom_fuxi_audio_post_voice_mic_mute(QcomFuxiAudioRt *rt, bool muted) {
+    const QcomFuxiAudioCmd cmd = {
+        .kind = (uint8_t)QCOM_FUXI_CMD_VOICE_MIC_MUTE,
+        .flag = muted ? 1u : 0u,
+        .phase = 0u,
+        .route = 0u,
+        .u32_arg = 0u,
+    };
+    return enqueue_cmd(rt, &cmd);
+}
+
+uint32_t qcom_fuxi_audio_pending_commands(QcomFuxiAudioRt *rt) {
+    if (!rt) return 0u;
+    cmd_lock(rt);
+    const uint32_t n = rt->cmd_count;
+    cmd_unlock(rt);
+    return n;
+}
+
+/* ---- Lock-free atomic state queries ---- */
+QcomVoicePhase qcom_fuxi_audio_get_voice_phase(const QcomFuxiAudioRt *rt) {
+    if (!rt) return VOICE_PHASE_IDLE;
+    return (QcomVoicePhase)__atomic_load_n(&rt->atomic_voice_phase, __ATOMIC_ACQUIRE);
+}
+
+QcomVoiceRoute qcom_fuxi_audio_get_voice_route(const QcomFuxiAudioRt *rt) {
+    if (!rt) return QCOM_VOICE_ROUTE_HANDSET;
+    return (QcomVoiceRoute)__atomic_load_n(&rt->atomic_voice_route, __ATOMIC_ACQUIRE);
+}
+
+bool qcom_fuxi_audio_get_voice_mic_muted(const QcomFuxiAudioRt *rt) {
+    if (!rt) return false;
+    return __atomic_load_n(&rt->atomic_mic_muted, __ATOMIC_ACQUIRE) != 0u;
+}
+
+/* ---- Single-owner audio worker thread state machine ---- */
 int qcom_fuxi_audio_on_endpoint_active(QcomFuxiAudioRt *rt, uint32_t ep_mask, bool running) {
-    if (!rt) return -1;
+    if (!rt) return QCOM_FUXI_ERR_INVALID;
     if (running) {
         rt->active_ep_mask |= ep_mask;
     } else {
         rt->active_ep_mask &= ~ep_mask;
     }
+
+    if (rt->voice_phase != VOICE_PHASE_IDLE) {
+        /* While a cellular voice call is active, Speaker/Receiver endpoint transitions
+         * drive live handset <-> speakerphone route switching without dropping the call. */
+        const uint32_t out_changed = ep_mask & (QCOM_FUXI_EP_SPEAKER | QCOM_FUXI_EP_RECEIVER);
+        if (out_changed != 0u) {
+            const bool want_rcv = (rt->active_ep_mask & QCOM_FUXI_EP_RECEIVER) != 0u;
+            const bool want_spk = (rt->active_ep_mask & QCOM_FUXI_EP_SPEAKER) != 0u;
+            if (running && (ep_mask & QCOM_FUXI_EP_RECEIVER) != 0u) {
+                return qcom_fuxi_audio_voice_set_route(rt, QCOM_VOICE_ROUTE_HANDSET);
+            }
+            if (running && (ep_mask & QCOM_FUXI_EP_SPEAKER) != 0u) {
+                return qcom_fuxi_audio_voice_set_route(rt, QCOM_VOICE_ROUTE_SPEAKERPHONE);
+            }
+            if (!running) {
+                if (want_rcv && !want_spk) {
+                    return qcom_fuxi_audio_voice_set_route(rt, QCOM_VOICE_ROUTE_HANDSET);
+                }
+                if (want_spk && !want_rcv) {
+                    return qcom_fuxi_audio_voice_set_route(rt, QCOM_VOICE_ROUTE_SPEAKERPHONE);
+                }
+            }
+        }
+        return 0;
+    }
+
     return sync_normal_pcm_route(rt);
+}
+
+int qcom_fuxi_audio_on_local_ringback(QcomFuxiAudioRt *rt, uint32_t sim_slot, bool active) {
+    if (!rt || sim_slot > 1u) return QCOM_FUXI_ERR_INVALID;
+    if (active) {
+        /* Never downgrade an active early-media or duplex call to local ringback. */
+        if (rt->voice_phase == VOICE_PHASE_EARLY_MEDIA || rt->voice_phase == VOICE_PHASE_DUPLEX) {
+            return 0;
+        }
+        return qcom_fuxi_audio_voice_set_phase(rt, VOICE_PHASE_LOCAL_RINGBACK, sim_slot,
+                                               rt->voice_route);
+    }
+    /* Stale local_ringback(false) after EARLY_MEDIA/DUPLEX must never kill the call. */
+    if (rt->voice_phase != VOICE_PHASE_LOCAL_RINGBACK) return 0;
+    return qcom_fuxi_audio_voice_set_phase(rt, VOICE_PHASE_IDLE, sim_slot, rt->voice_route);
+}
+
+int qcom_fuxi_audio_on_early_media(QcomFuxiAudioRt *rt, uint32_t sim_slot, bool active) {
+    if (!rt || sim_slot > 1u) return QCOM_FUXI_ERR_INVALID;
+    if (active) {
+        /* Never downgrade an already-connected duplex call on the same SIM slot. */
+        if (rt->voice_phase == VOICE_PHASE_DUPLEX && rt->voice_sim_slot == sim_slot) {
+            return 0;
+        }
+        return qcom_fuxi_audio_voice_set_phase(rt, VOICE_PHASE_EARLY_MEDIA, sim_slot,
+                                               rt->voice_route);
+    }
+    /* Stale early_media(false) after CALL_GRANT must never kill a duplex call. */
+    if (rt->voice_phase != VOICE_PHASE_EARLY_MEDIA) return 0;
+    return qcom_fuxi_audio_voice_set_phase(rt, VOICE_PHASE_IDLE, sim_slot, rt->voice_route);
+}
+
+int qcom_fuxi_audio_on_call_grant(QcomFuxiAudioRt *rt, uint32_t sim_slot) {
+    if (!rt || sim_slot > 1u) return QCOM_FUXI_ERR_INVALID;
+    return qcom_fuxi_audio_voice_set_phase(rt, VOICE_PHASE_DUPLEX, sim_slot, rt->voice_route);
+}
+
+int qcom_fuxi_audio_on_call_end(QcomFuxiAudioRt *rt) {
+    if (!rt) return QCOM_FUXI_ERR_INVALID;
+    return qcom_fuxi_audio_voice_set_phase(rt, VOICE_PHASE_IDLE, 0u, QCOM_VOICE_ROUTE_HANDSET);
 }
 
 int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
                                     uint32_t sim_slot, QcomVoiceRoute route) {
-    if (!rt || sim_slot > 1u) return -1;
+    if (!rt || sim_slot > 1u) return QCOM_FUXI_ERR_INVALID;
+    if (route != QCOM_VOICE_ROUTE_HANDSET && route != QCOM_VOICE_ROUTE_SPEAKERPHONE) {
+        return QCOM_FUXI_ERR_INVALID;
+    }
 
     const uint32_t vsid = qcom_fuxi_voice_vsid_for_sim(sim_slot);
+    const QcomVoicePhase prev_phase = rt->voice_phase;
+    const uint32_t prev_vsid = rt->voice_vsid;
     int rc = 0;
 
     /* If VSID changed while voice graphs were open, cleanly tear them down first. */
-    if ((rt->voice_rx_open || rt->voice_tx_open) && vsid != rt->voice_vsid) {
+    if ((rt->voice_rx_open || rt->voice_tx_open) && vsid != prev_vsid) {
         rc = teardown_voice_graphs(rt);
         if (rc != 0) return rc;
     }
@@ -372,20 +752,40 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         rt->voice_phase = VOICE_PHASE_IDLE;
         rt->voice_mic_muted = false;
         qcom_voice_ringback_reset(&rt->ringback);
+        sync_atomic_mirrors(rt);
         if (rt->amps && (rt->active_ep_mask & (QCOM_FUXI_EP_SPEAKER | QCOM_FUXI_EP_RECEIVER)) == 0u) {
             rc = qcom_cs35l41_set_route(rt->amps, QCOM_CS35L41_ROUTE_OFF);
             if (rc != 0) return rc;
         }
+        rc = ensure_amp_dai_mode(rt, QCOM_CS35L41_DAI_I2S_16BIT_48K);
+        if (rc != 0) return rc;
         return sync_normal_pcm_route(rt);
 
     case VOICE_PHASE_LOCAL_RINGBACK:
-        /* Local ringback plays via normal PCM path to earpiece (0x42 + GPIO 68 HIGH). */
+        /* Local ringback plays via normal Secondary MI2S PCM path to earpiece (0x42 + GPIO 68 HIGH)
+         * or speakerphone if selected, even if CoreAudio has not started Receiver IO. */
         rc = teardown_voice_graphs(rt);
         if (rc != 0) return rc;
-        qcom_voice_ringback_reset(&rt->ringback);
+        if (rt->transport.pcm_quiesce) {
+            rc = rt->transport.pcm_quiesce(rt->transport_ctx, false, true);
+            if (rc != 0) return rc;
+            rt->pcm_cap_started = false;
+        } else if (!rt->external_pcm_graphs && rt->pcm_cap_started) {
+            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_CAPTURE);
+            if (rc != 0) return rc;
+            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_MIC);
+            if (rc != 0) return rc;
+            rt->pcm_cap_started = false;
+        }
+        if (prev_phase != VOICE_PHASE_LOCAL_RINGBACK) {
+            qcom_voice_ringback_reset(&rt->ringback);
+        }
         rt->voice_phase = VOICE_PHASE_LOCAL_RINGBACK;
         rt->voice_mic_muted = true;
-        if (!rt->pcm_play_open) {
+        sync_atomic_mirrors(rt);
+        rc = ensure_amp_dai_mode(rt, QCOM_CS35L41_DAI_I2S_16BIT_48K);
+        if (rc != 0) return rc;
+        if (!rt->external_pcm_graphs && !rt->pcm_play_open) {
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_AR_SG_SPEAKER);
             if (rc != 0) return rc;
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_AR_SG_PLAY);
@@ -396,7 +796,7 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
             rc = qcom_cs35l41_set_route(rt->amps, cs35_route_for_voice(route));
             if (rc != 0) return rc;
         }
-        if (!rt->pcm_play_started) {
+        if (!rt->external_pcm_graphs && !rt->pcm_play_started) {
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_SPEAKER);
             if (rc != 0) return rc;
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_PLAY);
@@ -411,24 +811,41 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
 
     case VOICE_PHASE_EARLY_MEDIA:
     case VOICE_PHASE_DUPLEX: {
+        const bool use_tdm = (rt->voice_sink_mode == QCOM_FUXI_VOICE_SINK_TDM);
+        const QcomCs35l41DaiMode target_dai =
+            use_tdm ? QCOM_CS35L41_DAI_TDM_4X32_24BIT_48K : QCOM_CS35L41_DAI_I2S_16BIT_48K;
+
         /* Pause local PCM playback/capture before bringing up VCPM voice graphs. */
-        if (rt->pcm_play_started) {
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_PLAY);
-            if (rc != 0) return rc;
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_SPEAKER);
+        if (rt->transport.pcm_quiesce) {
+            rc = rt->transport.pcm_quiesce(rt->transport_ctx, true, true);
             if (rc != 0) return rc;
             rt->pcm_play_started = false;
-        }
-        if (rt->pcm_cap_started) {
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_CAPTURE);
-            if (rc != 0) return rc;
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_MIC);
-            if (rc != 0) return rc;
             rt->pcm_cap_started = false;
+        } else if (!rt->external_pcm_graphs) {
+            if (rt->pcm_play_started) {
+                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_PLAY);
+                if (rc != 0) return rc;
+                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_SPEAKER);
+                if (rc != 0) return rc;
+                rt->pcm_play_started = false;
+            }
+            if (rt->pcm_cap_started) {
+                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_CAPTURE);
+                if (rc != 0) return rc;
+                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_MIC);
+                if (rc != 0) return rc;
+                rt->pcm_cap_started = false;
+            }
         }
 
+        /* Reprogram CS35L41 DAI format/PLL cleanly while amps are off if needed. */
+        rc = ensure_amp_dai_mode(rt, target_dai);
+        if (rc != 0) return rc;
+
         if (!rt->voice_rx_open) {
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_TUTU_SG_VOICE_RX_DEV);
+            rt->voice_rx_dev_sg = rx_dev_sg_for_voice_route(route);
+            rt->voice_rx_sink_iid = rx_sink_iid_for_voice_route(route);
+            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, rt->voice_rx_dev_sg);
             if (rc != 0) return rc;
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_TUTU_SG_VOICE_RX_STRM);
             if (rc != 0) return rc;
@@ -437,48 +854,63 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
 
         const bool want_tx = (phase == VOICE_PHASE_DUPLEX);
         if (want_tx && !rt->voice_tx_open) {
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_TUTU_SG_VOICE_TX_DEV);
+            rt->voice_tx_dev_sg = tx_dev_sg_for_voice_route(route);
+            rt->voice_tx_src_iid = tx_src_iid_for_voice_route(route);
+            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, rt->voice_tx_dev_sg);
             if (rc != 0) return rc;
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_TUTU_SG_VOICE_TX_STRM);
             if (rc != 0) return rc;
             rt->voice_tx_open = true;
         }
 
-        /* Bind VSID + TX channel count + calibration keys via VCPM APM SET_CFG. */
+        /* Bind VSID + TX channel count + calibration keys + TDM/CODEC_DMA interface cfg. */
         rc = send_vcpm_vsid(rt, vsid);
         if (rc != 0) return rc;
         rc = send_vcpm_tx_channels(rt, vsid, tx_channels_for_voice_route(route));
         if (rc != 0) return rc;
         rc = send_vcpm_cal_keys(rt, vsid, 3u /* wideband / EVS default */);
         if (rc != 0) return rc;
-
-        if (rt->amps) {
-            rc = qcom_cs35l41_set_route(rt->amps, cs35_route_for_voice(route));
+        if (use_tdm) {
+            rc = send_tdm_intf_cfg(rt, rt->voice_rx_sink_iid, tdm_slot_mask_for_voice_route(route));
+            if (rc != 0) return rc;
+        }
+        if (want_tx) {
+            rc = send_codec_dma_intf_cfg(rt, rt->voice_tx_src_iid,
+                                         codec_dma_mask_for_voice_route(route));
             if (rc != 0) return rc;
         }
 
         if (!rt->voice_rx_started) {
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_TUTU_SG_VOICE_RX_DEV);
+            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, rt->voice_rx_dev_sg);
             if (rc != 0) return rc;
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_TUTU_SG_VOICE_RX_STRM);
             if (rc != 0) return rc;
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_TUTU_SG_VOICE_RX_DEV);
+            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, rt->voice_rx_dev_sg);
             if (rc != 0) return rc;
             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_TUTU_SG_VOICE_RX_STRM);
             if (rc != 0) return rc;
             rt->voice_rx_started = true;
         }
 
+        if (rt->amps) {
+            rc = qcom_cs35l41_set_route(rt->amps, cs35_route_for_voice(route));
+            if (rc != 0) return rc;
+        }
+
         if (want_tx) {
-            rt->voice_mic_muted = false;
-            rc = set_mic_hw(rt, true, mic_mask_for_voice_route(route));
+            /* Preserve user mute state if already in DUPLEX on the same SIM slot. */
+            if (prev_phase != VOICE_PHASE_DUPLEX || vsid != prev_vsid) {
+                rt->voice_mic_muted = false;
+            }
+            rc = set_mic_hw(rt, !rt->voice_mic_muted,
+                            rt->voice_mic_muted ? 0u : mic_mask_for_voice_route(route));
             if (rc != 0) return rc;
             if (!rt->voice_tx_started) {
-                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_TUTU_SG_VOICE_TX_DEV);
+                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, rt->voice_tx_dev_sg);
                 if (rc != 0) return rc;
                 rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_TUTU_SG_VOICE_TX_STRM);
                 if (rc != 0) return rc;
-                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_TUTU_SG_VOICE_TX_DEV);
+                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, rt->voice_tx_dev_sg);
                 if (rc != 0) return rc;
                 rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_TUTU_SG_VOICE_TX_STRM);
                 if (rc != 0) return rc;
@@ -489,7 +921,7 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
             if (rt->voice_tx_started) {
                 rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_TUTU_SG_VOICE_TX_STRM);
                 if (rc != 0) return rc;
-                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_TUTU_SG_VOICE_TX_DEV);
+                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, rt->voice_tx_dev_sg);
                 if (rc != 0) return rc;
                 rt->voice_tx_started = false;
             }
@@ -499,30 +931,53 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         }
 
         rt->voice_phase = phase;
+        sync_atomic_mirrors(rt);
         return 0;
     }
     default:
-        return -1;
+        return QCOM_FUXI_ERR_INVALID;
     }
 }
 
 int qcom_fuxi_audio_voice_set_route(QcomFuxiAudioRt *rt, QcomVoiceRoute route) {
-    if (!rt) return -1;
-    if (route != QCOM_VOICE_ROUTE_HANDSET && route != QCOM_VOICE_ROUTE_SPEAKERPHONE) return -1;
+    if (!rt) return QCOM_FUXI_ERR_INVALID;
+    if (route != QCOM_VOICE_ROUTE_HANDSET && route != QCOM_VOICE_ROUTE_SPEAKERPHONE) {
+        return QCOM_FUXI_ERR_INVALID;
+    }
+
+    if (rt->voice_phase == VOICE_PHASE_IDLE) {
+        rt->voice_route = route;
+        sync_atomic_mirrors(rt);
+        return 0;
+    }
+    if (rt->voice_route == route) {
+        return 0;
+    }
 
     rt->voice_route = route;
-    if (rt->voice_phase == VOICE_PHASE_IDLE) return 0;
+    sync_atomic_mirrors(rt);
 
     /* Live mid-call handset <-> speakerphone transition:
-     * NEVER close the VCPM voice graph; update GPIO 68 + CS35L41 power/gain +
-     * mic channel mask + VCPM TX channel config in place. */
+     * NEVER stop/close the VCPM voice graph; update GPIO 68 + CS35L41 power/gain +
+     * TDM slot mask + VCPM TX channels + CODEC_DMA/WCD9385 mic mask in place. */
     if (rt->amps) {
         const int rc = qcom_cs35l41_set_route(rt->amps, cs35_route_for_voice(route));
+        if (rc != 0) return rc;
+    }
+    if ((rt->voice_phase == VOICE_PHASE_EARLY_MEDIA || rt->voice_phase == VOICE_PHASE_DUPLEX) &&
+        rt->voice_sink_mode == QCOM_FUXI_VOICE_SINK_TDM && rt->voice_rx_open) {
+        const int rc = send_tdm_intf_cfg(rt, rt->voice_rx_sink_iid,
+                                         tdm_slot_mask_for_voice_route(route));
         if (rc != 0) return rc;
     }
     if (rt->voice_phase == VOICE_PHASE_DUPLEX) {
         int rc = send_vcpm_tx_channels(rt, rt->voice_vsid, tx_channels_for_voice_route(route));
         if (rc != 0) return rc;
+        if (rt->voice_tx_open) {
+            rc = send_codec_dma_intf_cfg(rt, rt->voice_tx_src_iid,
+                                         codec_dma_mask_for_voice_route(route));
+            if (rc != 0) return rc;
+        }
         if (!rt->voice_mic_muted) {
             rc = set_mic_hw(rt, true, mic_mask_for_voice_route(route));
             if (rc != 0) return rc;
@@ -532,10 +987,177 @@ int qcom_fuxi_audio_voice_set_route(QcomFuxiAudioRt *rt, QcomVoiceRoute route) {
 }
 
 int qcom_fuxi_audio_voice_set_mic_mute(QcomFuxiAudioRt *rt, bool muted) {
-    if (!rt) return -1;
+    if (!rt) return QCOM_FUXI_ERR_INVALID;
     rt->voice_mic_muted = muted;
+    sync_atomic_mirrors(rt);
     if (rt->voice_phase != VOICE_PHASE_DUPLEX) return 0;
     return set_mic_hw(rt, !muted, muted ? 0u : mic_mask_for_voice_route(rt->voice_route));
+}
+
+static bool has_pending_voice_upgrade_locked(const QcomFuxiAudioRt *rt, uint32_t sim_slot) {
+    for (uint32_t i = 0u; i < rt->cmd_count; ++i) {
+        const QcomFuxiAudioCmd *c = &rt->cmd_ring[(rt->cmd_head + i) % QCOM_FUXI_CMD_QUEUE_CAP];
+        if (c->kind == QCOM_FUXI_CMD_VOICE_CALL_END) return false;
+        if (c->kind == QCOM_FUXI_CMD_VOICE_CALL_GRANT && c->u32_arg == sim_slot) return true;
+        if (c->kind == QCOM_FUXI_CMD_VOICE_EARLY_MEDIA && c->flag != 0u && c->u32_arg == sim_slot) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int exec_cmd(QcomFuxiAudioRt *rt, const QcomFuxiAudioCmd *cmd) {
+    switch ((QcomFuxiAudioCmdKind)cmd->kind) {
+    case QCOM_FUXI_CMD_ENDPOINT_ACTIVE:
+        return qcom_fuxi_audio_on_endpoint_active(rt, cmd->u32_arg, cmd->flag != 0u);
+    case QCOM_FUXI_CMD_VOICE_PHASE:
+        return qcom_fuxi_audio_voice_set_phase(rt, (QcomVoicePhase)cmd->phase, cmd->u32_arg,
+                                               (QcomVoiceRoute)cmd->route);
+    case QCOM_FUXI_CMD_VOICE_LOCAL_RINGBACK:
+        return qcom_fuxi_audio_on_local_ringback(rt, cmd->u32_arg, cmd->flag != 0u);
+    case QCOM_FUXI_CMD_VOICE_EARLY_MEDIA:
+        return qcom_fuxi_audio_on_early_media(rt, cmd->u32_arg, cmd->flag != 0u);
+    case QCOM_FUXI_CMD_VOICE_CALL_GRANT:
+        return qcom_fuxi_audio_on_call_grant(rt, cmd->u32_arg);
+    case QCOM_FUXI_CMD_VOICE_CALL_END:
+        return qcom_fuxi_audio_on_call_end(rt);
+    case QCOM_FUXI_CMD_VOICE_ROUTE:
+        return qcom_fuxi_audio_voice_set_route(rt, (QcomVoiceRoute)cmd->route);
+    case QCOM_FUXI_CMD_VOICE_MIC_MUTE:
+        return qcom_fuxi_audio_voice_set_mic_mute(rt, cmd->flag != 0u);
+    default:
+        return QCOM_FUXI_ERR_INVALID;
+    }
+}
+
+int qcom_fuxi_audio_drain_commands(QcomFuxiAudioRt *rt, unsigned *out_processed) {
+    if (!rt) return QCOM_FUXI_ERR_INVALID;
+    unsigned processed = 0u;
+    int first_err = 0;
+
+    for (unsigned iter = 0u; iter < QCOM_FUXI_CMD_QUEUE_CAP * 2u; ++iter) {
+        QcomFuxiAudioCmd cmd;
+        bool has_cmd = false;
+        bool skip = false;
+
+        cmd_lock(rt);
+        if (rt->cmd_count > 0u) {
+            cmd = rt->cmd_ring[rt->cmd_head];
+            rt->cmd_head = (rt->cmd_head + 1u) % QCOM_FUXI_CMD_QUEUE_CAP;
+            rt->cmd_count--;
+            has_cmd = true;
+            /* Glitch-free coalescing: skip transient early_media(false) / local_ringback(false)
+             * when an immediate upgrade (CALL_GRANT / EARLY_MEDIA(true)) is already queued. */
+            if ((cmd.kind == QCOM_FUXI_CMD_VOICE_EARLY_MEDIA ||
+                 cmd.kind == QCOM_FUXI_CMD_VOICE_LOCAL_RINGBACK) &&
+                cmd.flag == 0u && has_pending_voice_upgrade_locked(rt, cmd.u32_arg)) {
+                skip = true;
+            }
+        }
+        cmd_unlock(rt);
+
+        if (!has_cmd) break;
+        processed++;
+        if (skip) continue;
+
+        const int rc = exec_cmd(rt, &cmd);
+        if (rc != 0 && first_err == 0) first_err = rc;
+    }
+
+    if (out_processed) *out_processed = processed;
+    return first_err;
+}
+
+void qcom_fuxi_audio_get_plan(const QcomFuxiAudioRt *rt, QcomFuxiAudioPlan *out_plan) {
+    if (!out_plan) return;
+    for (size_t i = 0; i < sizeof(*out_plan); ++i) ((uint8_t *)out_plan)[i] = 0u;
+    if (!rt) return;
+
+    out_plan->voice_phase = rt->voice_phase;
+    out_plan->voice_route = rt->voice_route;
+
+    switch (rt->voice_phase) {
+    case VOICE_PHASE_LOCAL_RINGBACK:
+        /* Auto-enable receiver (or speakerphone) PCM output for 450 Hz ringback
+         * even when ioa2->receiver_running == 0! */
+        out_plan->want_pcm_output = true;
+        out_plan->pcm_output_route = cs35_route_for_voice(rt->voice_route);
+        out_plan->local_ringback_active = true;
+        out_plan->want_pcm_input = false;
+        out_plan->want_mic_hw = false;
+        out_plan->mic_hw_mask = 0u;
+        out_plan->voice_vcpm_active = false;
+        break;
+
+    case VOICE_PHASE_EARLY_MEDIA:
+        out_plan->want_pcm_output = false;
+        out_plan->pcm_output_route = QCOM_CS35L41_ROUTE_OFF;
+        out_plan->local_ringback_active = false;
+        out_plan->want_pcm_input = false;
+        out_plan->want_mic_hw = false;
+        out_plan->mic_hw_mask = 0u;
+        out_plan->voice_vcpm_active = true;
+        break;
+
+    case VOICE_PHASE_DUPLEX:
+        out_plan->want_pcm_output = false;
+        out_plan->pcm_output_route = QCOM_CS35L41_ROUTE_OFF;
+        out_plan->local_ringback_active = false;
+        out_plan->want_pcm_input = false;
+        out_plan->want_mic_hw = !rt->voice_mic_muted;
+        out_plan->mic_hw_mask = rt->voice_mic_muted ? 0u : mic_mask_for_voice_route(rt->voice_route);
+        out_plan->voice_vcpm_active = true;
+        break;
+
+    case VOICE_PHASE_IDLE:
+    default: {
+        const bool want_rcv = (rt->active_ep_mask & QCOM_FUXI_EP_RECEIVER) != 0u;
+        const bool want_spk = (rt->active_ep_mask & QCOM_FUXI_EP_SPEAKER) != 0u;
+        const bool want_mic = (rt->active_ep_mask & QCOM_FUXI_EP_MIC) != 0u;
+        out_plan->want_pcm_output = want_rcv || want_spk;
+        out_plan->pcm_output_route = want_rcv ? QCOM_CS35L41_ROUTE_EARPIECE_HANDSET
+                                     : want_spk ? QCOM_CS35L41_ROUTE_SPEAKER_STEREO
+                                                : QCOM_CS35L41_ROUTE_OFF;
+        out_plan->local_ringback_active = false;
+        out_plan->want_pcm_input = want_mic;
+        out_plan->want_mic_hw = want_mic;
+        out_plan->mic_hw_mask = want_mic ? QCOM_FUXI_MIC_MASK_AMIC1 : 0u;
+        out_plan->voice_vcpm_active = false;
+        break;
+    }
+    }
+}
+
+int qcom_fuxi_audio_step(QcomFuxiAudioRt *rt, bool speaker_running, bool receiver_running,
+                         bool mic_running, QcomFuxiAudioPlan *out_plan) {
+    if (!rt) return QCOM_FUXI_ERR_INVALID;
+    int rc = qcom_fuxi_audio_drain_commands(rt, NULL);
+
+    const uint32_t polled = (speaker_running ? QCOM_FUXI_EP_SPEAKER : 0u) |
+                            (receiver_running ? QCOM_FUXI_EP_RECEIVER : 0u) |
+                            (mic_running ? QCOM_FUXI_EP_MIC : 0u);
+    const uint32_t changed = polled ^ rt->last_polled_ep_mask;
+    rt->last_polled_ep_mask = polled;
+
+    if (changed != 0u) {
+        /* Apply additions before removals so Speaker <-> Receiver handoffs never
+         * transiently drop active_ep_mask to 0 and glitch amps off/on. */
+        const uint32_t added = changed & polled & ~rt->active_ep_mask;
+        const uint32_t removed = changed & ~polled & rt->active_ep_mask;
+        if (added != 0u) {
+            const int r = qcom_fuxi_audio_on_endpoint_active(rt, added, true);
+            if (r != 0 && rc == 0) rc = r;
+        }
+        if (removed != 0u) {
+            const int r = qcom_fuxi_audio_on_endpoint_active(rt, removed, false);
+            if (r != 0 && rc == 0) rc = r;
+        }
+    }
+
+    if (out_plan) {
+        qcom_fuxi_audio_get_plan(rt, out_plan);
+    }
+    return rc;
 }
 
 void qcom_fuxi_audio_render_period(QcomFuxiAudioRt *rt, const int16_t *ring_src,
