@@ -9,8 +9,8 @@ SAN_FLAGS="${SAN_FLAGS--fsanitize=address,undefined -fno-omit-frame-pointer}"
 
 mkdir -p "${OUT}"
 
-echo "[1/2] Compiling and running C11 host unit tests (ASan + UBSan)..."
-${CC} -std=c11 -O1 -g ${SAN_FLAGS} -Wall -Wextra -Werror -Wpedantic \
+echo "[1/2] Compiling and running C11 host unit tests (ASan + UBSan + pthreads)..."
+${CC} -std=c11 -O1 -g -pthread ${SAN_FLAGS} -Wall -Wextra -Werror -Wpedantic \
     -I "${ROOT}/include" \
     "${ROOT}/src/QcomCs35l41.c" \
     "${ROOT}/src/QcomFuxiAudioRt.c" \

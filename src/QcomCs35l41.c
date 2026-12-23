@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Dual Cirrus Logic CS35L41 register programs, wire runner, and GPIO 68
+ * Dual Cirrus Logic CS35L41 register programs, wire runner, DAI mode selector
+ * (Secondary MI2S 1.536 MHz <-> Secondary TDM 6.144 MHz), and TLMM GPIO 68
  * handset/speaker route controller for SM8550 (fuxi).
  */
 #include "QcomCs35l41.h"
@@ -48,6 +49,27 @@ static uint32_t clamp_gain(uint32_t gain_idx) {
     return gain_idx > CS35L41_GAIN_MAX ? CS35L41_GAIN_MAX : gain_idx;
 }
 
+static void p_append_dai_mode(Prog *p, QcomCs35l41DaiMode mode) {
+    const bool tdm = (mode == QCOM_CS35L41_DAI_TDM_4X32_24BIT_48K);
+    const uint32_t slot_width = tdm ? 32u : 16u;
+    const uint32_t asp_fmt = tdm ? 0u : 2u; /* 0 = DSP_A (1-bit sync delay), 2 = I2S */
+    const uint32_t rx_wl = tdm ? 24u : 16u;
+    const uint32_t pll_code = tdm ? CS35L41_PLL_CLK_6P144MHZ : CS35L41_PLL_CLK_1P536MHZ;
+    const uint32_t fs_mon = tdm ? CS35L41_FS_MON_6P144MHZ : CS35L41_FS_MON_1P536MHZ;
+
+    p_update(p, CS35L41_REG_SP_FORMAT, 0xFF000000u | 0x0755u, (slot_width << 24) | (asp_fmt << 8));
+    p_update(p, CS35L41_REG_SP_RX_WL, 0x3Fu, rx_wl);
+    p_update(p, CS35L41_REG_GLOBAL_CLK_CTRL, 0x1Fu, 0x03u); /* 48 kHz */
+
+    p_update(p, CS35L41_REG_PLL_CLK_CTRL, 0x800u, 0x800u);
+    p_update(p, CS35L41_REG_PLL_CLK_CTRL, 0x7E0u, pll_code << 5);
+    p_update(p, CS35L41_REG_PLL_CLK_CTRL, 0x10u, 0u);
+    p_update(p, CS35L41_REG_PLL_CLK_CTRL, 0x7u, 0u);
+    p_update(p, CS35L41_REG_PLL_CLK_CTRL, 0x800u, 0u);
+    p_update(p, CS35L41_REG_PLL_CLK_CTRL, 0x10u, 0x10u);
+    p_write(p, CS35L41_REG_TST_FS_MON0, fs_mon);
+}
+
 unsigned qcom_cs35l41_init_program(QcomCs35l41Step *out, unsigned slot, uint32_t gain_idx) {
     if (!out) return 0u;
     Prog p = { out, 0u };
@@ -93,19 +115,8 @@ unsigned qcom_cs35l41_init_program(QcomCs35l41Step *out, unsigned slot, uint32_t
     p_update(&p, CS35L41_REG_SP_HIZ_CTRL, 0x3u, 0x3u);
     p_update(&p, CS35L41_REG_GPIO_PAD_CONTROL, 0x07000000u, 4u << 24);
 
-    /* I2S clock slave, 16-bit word length, 48 kHz global sample rate */
-    p_update(&p, CS35L41_REG_SP_FORMAT, 0xFF000000u | 0x0755u, (16u << 24) | (2u << 8));
-    p_update(&p, CS35L41_REG_SP_RX_WL, 0x3Fu, 16u);
-    p_update(&p, CS35L41_REG_GLOBAL_CLK_CTRL, 0x1Fu, 0x03u);
-
-    /* PLL locked to 1.536 MHz SCLK (code 0x1B) + FS monitor */
-    p_update(&p, CS35L41_REG_PLL_CLK_CTRL, 0x800u, 0x800u);
-    p_update(&p, CS35L41_REG_PLL_CLK_CTRL, 0x7E0u, 0x1Bu << 5);
-    p_update(&p, CS35L41_REG_PLL_CLK_CTRL, 0x10u, 0u);
-    p_update(&p, CS35L41_REG_PLL_CLK_CTRL, 0x7u, 0u);
-    p_update(&p, CS35L41_REG_PLL_CLK_CTRL, 0x800u, 0u);
-    p_update(&p, CS35L41_REG_PLL_CLK_CTRL, 0x10u, 0x10u);
-    p_write(&p, CS35L41_REG_TST_FS_MON0, 52u | (84u << 12));
+    /* Default DAI format: I2S clock slave, 16-bit word length, 48 kHz, 1.536 MHz SCLK */
+    p_append_dai_mode(&p, QCOM_CS35L41_DAI_I2S_16BIT_48K);
 
     /* Route DAC PCM1 from ASPRX1, select channel slot, set gain and 0 dB digital volume */
     p_update(&p, CS35L41_REG_DAC_PCM1_SRC, 0x7Fu, CS35L41_DAC_SRC_ASPRX1);
@@ -113,6 +124,16 @@ unsigned qcom_cs35l41_init_program(QcomCs35l41Step *out, unsigned slot, uint32_t
     p_update(&p, CS35L41_REG_AMP_GAIN_CTRL, 0x3E0u, gain << 5);
     p_update(&p, CS35L41_REG_AMP_DIG_VOL_CTRL, 0x7FFu << 3, 0u);
 
+    return p.count;
+}
+
+unsigned qcom_cs35l41_set_dai_mode_program(QcomCs35l41Step *out, QcomCs35l41DaiMode mode) {
+    if (!out) return 0u;
+    if (mode != QCOM_CS35L41_DAI_I2S_16BIT_48K && mode != QCOM_CS35L41_DAI_TDM_4X32_24BIT_48K) {
+        return 0u;
+    }
+    Prog p = { out, 0u };
+    p_append_dai_mode(&p, mode);
     return p.count;
 }
 
@@ -346,11 +367,37 @@ int qcom_cs35l41_init(QcomCs35l41Controller *ctrl, const QcomCs35l41BusOps *ops,
 
     ctrl->initialized = true;
     ctrl->route = QCOM_CS35L41_ROUTE_OFF;
+    ctrl->dai_mode = QCOM_CS35L41_DAI_I2S_16BIT_48K;
+    return 0;
+}
+
+int qcom_cs35l41_set_dai_mode(QcomCs35l41Controller *ctrl, QcomCs35l41DaiMode mode) {
+    if (!ctrl || !ctrl->initialized) return -1;
+    if (mode != QCOM_CS35L41_DAI_I2S_16BIT_48K && mode != QCOM_CS35L41_DAI_TDM_4X32_24BIT_48K) {
+        return -1;
+    }
+    if (ctrl->dai_mode == mode) return 0;
+
+    /* Power down both amps cleanly before modifying ASP format & PLL clock source. */
+    int rc = power_amp(ctrl, QCOM_CS35L41_AMP_BOTTOM, false, CS35L41_GAIN_SPEAKER);
+    if (rc != 0) return rc;
+    rc = power_amp(ctrl, QCOM_CS35L41_AMP_TOP, false, CS35L41_GAIN_SPEAKER);
+    if (rc != 0) return rc;
+    ctrl->route = QCOM_CS35L41_ROUTE_OFF;
+
+    QcomCs35l41Step steps[QCOM_CS35L41_MAX_STEPS];
+    const unsigned n = qcom_cs35l41_set_dai_mode_program(steps, mode);
+    for (unsigned amp = 0u; amp < QCOM_CS35L41_AMP_COUNT; ++amp) {
+        rc = exec_program(ctrl, amp, steps, n, NULL);
+        if (rc != 0) return rc;
+    }
+    ctrl->dai_mode = mode;
     return 0;
 }
 
 int qcom_cs35l41_set_route(QcomCs35l41Controller *ctrl, QcomCs35l41Route route) {
     if (!ctrl || !ctrl->initialized) return -1;
+    if (ctrl->route == route) return 0;
 
     int rc = 0;
     switch (route) {
@@ -364,7 +411,7 @@ int qcom_cs35l41_set_route(QcomCs35l41Controller *ctrl, QcomCs35l41Route route) 
         break;
 
     case QCOM_CS35L41_ROUTE_EARPIECE_HANDSET:
-        /* Mute/power down 0x40 Bottom first, drive TLMM GPIO 68 HIGH (rcv_gpio_high),
+        /* Power down 0x40 Bottom first, drive TLMM GPIO 68 HIGH (rcv_gpio_high),
          * then enable 0x42 Top with PCM Source = ASP and AMP PCM Gain = 13. */
         rc = power_amp(ctrl, QCOM_CS35L41_AMP_BOTTOM, false, CS35L41_GAIN_SPEAKER);
         if (rc != 0) return rc;

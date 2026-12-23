@@ -1,11 +1,17 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Dual Cirrus Logic CS35L41 speaker/earpiece amplifier driver for SM8550 (fuxi).
- * Hardware topology (QUP2 SE0 I2C @ 0x00880000, Secondary MI2S GPIO 121-124):
- *   - Amp 0 ("T", Top/Left/Receiver): I2C 0x42, RST GPIO 182, IRQ GPIO 98, I2S slot 0
- *   - Amp 1 ("B", Bottom/Right):      I2C 0x40, RST GPIO 183, IRQ GPIO 99, I2S slot 1
- *   - Receiver acoustic switch:       TLMM GPIO 68 (HIGH = earpiece, LOW = speaker)
+ * Hardware topology (verified from live Xiaomi 13 DTBO/DT & odm mixer_paths_overlay_static.xml):
+ *   - I2C control bus:                QUP2 SE0 @ 0x00880000 (SDA GPIO 0, SCL GPIO 1)
+ *   - Secondary LPAIF I2S/TDM bus:    GPIO 121..124 (tdm1_{clk,din,ws,dout} -> i2s1_{sck,data0,ws,data1})
+ *   - Amp 0 ("T", Top/Left/Receiver): I2C 0x42, RST GPIO 182 (0xb6), IRQ GPIO 98 (0x62), slot 0
+ *   - Amp 1 ("B", Bottom/Right):      I2C 0x40, RST GPIO 183 (0xb7), IRQ GPIO 99 (0x63), slot 1
+ *   - Receiver acoustic switch:       TLMM GPIO 68 (pinctrl rcv_gpio_high = HIGH earpiece,
+ *                                     rcv_gpio_low = LOW speaker)
  *   - Internal boost:                 1000 nH inductor, 15 uF cap, 4000 mA peak current
+ *   - DAI modes supported:
+ *       * Secondary MI2S: 48 kHz, 16-bit slot/WL, I2S fmt=2, 1.536 MHz SCLK (PLL code 0x1B)
+ *       * Secondary TDM:  48 kHz, 4x32-bit slots, 24-bit WL, DSP_A fmt=0, 6.144 MHz SCLK (PLL code 0x28)
  */
 #ifndef QCOM_CS35L41_H
 #define QCOM_CS35L41_H
@@ -23,10 +29,10 @@ extern "C" {
 #define QCOM_CS35L41_I2C_SDA_GPIO       0u
 #define QCOM_CS35L41_I2C_SCL_GPIO       1u
 #define QCOM_CS35L41_MI2S_GPIO_FIRST    121u
-#define QCOM_CS35L41_MI2S_GPIO_COUNT    4u            /* GPIO 121..124 */
+#define QCOM_CS35L41_MI2S_GPIO_COUNT    4u            /* GPIO 121..124 (i2s1_sck/data0/ws/data1) */
 
-#define QCOM_CS35L41_AMP_TOP            0u            /* Top / Left / Receiver */
-#define QCOM_CS35L41_AMP_BOTTOM         1u            /* Bottom / Right */
+#define QCOM_CS35L41_AMP_TOP            0u            /* Top / Left / Receiver ("T") */
+#define QCOM_CS35L41_AMP_BOTTOM         1u            /* Bottom / Right ("B") */
 #define QCOM_CS35L41_AMP_COUNT          2u
 
 #define QCOM_CS35L41_ADDR_TOP           0x42u
@@ -35,7 +41,7 @@ extern "C" {
 #define QCOM_CS35L41_RST_GPIO_BOTTOM    183u
 #define QCOM_CS35L41_IRQ_GPIO_TOP       98u
 #define QCOM_CS35L41_IRQ_GPIO_BOTTOM    99u
-#define QCOM_CS35L41_RCV_SWITCH_GPIO    68u           /* rcv_gpio_high / rcv_gpio_low */
+#define QCOM_CS35L41_RCV_SWITCH_GPIO    68u           /* rcv_gpio_high (HIGH) / rcv_gpio_low (LOW) */
 
 #define QCOM_CS35L41_BOOST_IND_NH       1000u
 #define QCOM_CS35L41_BOOST_CAP_UF       15u
@@ -94,7 +100,13 @@ extern "C" {
 #define CS35L41_IRQ3_PLL_LOCK           0x00000002u   /* IRQ1_STATUS3 */
 #define CS35L41_IRQ1_ERROR_MASK         0x800281C0u
 
-/* PCM source and analog gain settings (from mixer_paths_overlay_static.xml) */
+/* PLL reference clock codes & FS monitor thresholds (from cs35l41_pll_sysclk / cs35l41_fs_mon) */
+#define CS35L41_PLL_CLK_1P536MHZ        0x1Bu         /* 1.536 MHz SCLK (48 kHz 2x16-bit I2S) */
+#define CS35L41_PLL_CLK_6P144MHZ        0x28u         /* 6.144 MHz SCLK (48 kHz 4x32-bit TDM) */
+#define CS35L41_FS_MON_1P536MHZ         (52u | (84u << 12))
+#define CS35L41_FS_MON_6P144MHZ         (16u | (24u << 12))
+
+/* PCM source and analog gain settings (from odm mixer_paths_overlay_static.xml) */
 #define CS35L41_DAC_SRC_ASPRX1          0x08u         /* PCM Source = ASP */
 #define CS35L41_GAIN_SPEAKER            18u           /* T/B AMP PCM Gain = 18 (18.5 dB) */
 #define CS35L41_GAIN_HANDSET            13u           /* T AMP PCM Gain = 13 (13.5 dB) */
@@ -106,6 +118,11 @@ typedef enum {
     QCOM_CS35L41_ROUTE_EARPIECE_HANDSET = 2,
     QCOM_CS35L41_ROUTE_SPEAKERPHONE = 3,
 } QcomCs35l41Route;
+
+typedef enum {
+    QCOM_CS35L41_DAI_I2S_16BIT_48K = 0,       /* Secondary MI2S: I2S fmt=2, 16b slot/WL, 1.536 MHz */
+    QCOM_CS35L41_DAI_TDM_4X32_24BIT_48K = 1,  /* Stock fuxi TDM: DSP_A fmt=0, 32b slot, 24b WL, 6.144 MHz */
+} QcomCs35l41DaiMode;
 
 enum {
     CS35L41_STEP_WRITE = 1,
@@ -163,6 +180,7 @@ typedef struct {
     bool initialized;
     bool rcv_gpio_high;
     QcomCs35l41Route route;
+    QcomCs35l41DaiMode dai_mode;
     bool amp_powered[QCOM_CS35L41_AMP_COUNT];
     uint32_t amp_gain[QCOM_CS35L41_AMP_COUNT];
     uint32_t devid[QCOM_CS35L41_AMP_COUNT];
@@ -186,6 +204,7 @@ static inline uint32_t qcom_cs35l41_be32_decode(const uint8_t b[4]) {
 
 /* Program builders */
 unsigned qcom_cs35l41_init_program(QcomCs35l41Step *out, unsigned slot, uint32_t gain_idx);
+unsigned qcom_cs35l41_set_dai_mode_program(QcomCs35l41Step *out, QcomCs35l41DaiMode mode);
 unsigned qcom_cs35l41_power_up_program(QcomCs35l41Step *out, uint32_t gain_idx);
 unsigned qcom_cs35l41_power_down_program(QcomCs35l41Step *out);
 unsigned qcom_cs35l41_set_gain_program(QcomCs35l41Step *out, uint32_t gain_idx);
@@ -196,8 +215,9 @@ void qcom_cs35l41_run_start(QcomCs35l41Run *r, const QcomCs35l41Step *steps, uns
 int qcom_cs35l41_run_next(QcomCs35l41Run *r, QcomCs35l41Action *a);
 void qcom_cs35l41_run_result(QcomCs35l41Run *r, uint32_t value);
 
-/* High-level dual-amp & GPIO 68 route controller */
+/* High-level dual-amp, DAI mode & GPIO 68 route controller */
 int qcom_cs35l41_init(QcomCs35l41Controller *ctrl, const QcomCs35l41BusOps *ops, void *ctx);
+int qcom_cs35l41_set_dai_mode(QcomCs35l41Controller *ctrl, QcomCs35l41DaiMode mode);
 int qcom_cs35l41_set_route(QcomCs35l41Controller *ctrl, QcomCs35l41Route route);
 int qcom_cs35l41_read_status(QcomCs35l41Controller *ctrl, unsigned amp,
                              uint32_t *out_irq1, uint32_t *out_irq3);
